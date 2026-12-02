@@ -9,6 +9,11 @@
 
 mod file;
 pub mod import;
+mod revisions;
+
+pub use revisions::RevisionContextKind;
+pub use revisions::RevisionRef;
+pub use revisions::next_revision_timestamp;
 
 pub use file::DOMAIN_FILE;
 pub use file::DomainFile;
