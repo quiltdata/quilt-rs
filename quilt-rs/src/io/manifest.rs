@@ -122,20 +122,35 @@ pub async fn tag_timestamp(
     manifest_uri: &ManifestUri,
     timestamp: jiff::Timestamp,
 ) -> Res {
-    // Tag the new commit.
-    // If {self.commit.tag} does not already exist at
-    // {self.remote}/.quilt/named_packages/{self.namespace},
-    // create it with the value of {self.commit.hash}
-    // TODO: Otherwise try again with the current timestamp as the tag
-    // (e.g., try five times with exponential backoff, then Error)
-    // NB: the key has one-second resolution and holds the *commit* time, so two
-    // commits of the same namespace made within one second collide even if
-    // pushed hours apart. `upload_tag` overwrites, so the second push silently
-    // takes over the tag and the *first* revision is left with a manifest but no
-    // history entry.
-    let tag_timestamp =
-        TagUri::timestamp(manifest_uri, Seconds(crate::time::whole_seconds(timestamp)));
-    upload_tag(remote, manifest_uri, tag_timestamp).await
+    // Timestamp pointers are one-second keys. Reserve a free slot rather than
+    // overwriting a different revision published in the same second.
+    // A bounded forward search preserves the existing key format.
+    const MAX_TIMESTAMP_SLOTS: i64 = 32;
+    let first = crate::time::whole_seconds(timestamp);
+    for offset in 0..MAX_TIMESTAMP_SLOTS {
+        let seconds = first.checked_add(offset).ok_or_else(|| {
+            Error::PackageOp(PackageOpError::Push(
+                "timestamp tag overflow while allocating history slot".to_string(),
+            ))
+        })?;
+        let tag = TagUri::timestamp(manifest_uri, Seconds(seconds));
+        let uri = S3Uri::from(tag);
+        match remote
+            .put_object_if(
+                manifest_uri.origin.as_ref(),
+                &uri,
+                manifest_uri.hash.as_bytes().to_vec(),
+                &WriteCondition::Absent,
+            )
+            .await?
+        {
+            ConditionalPut::Written => return Ok(()),
+            ConditionalPut::Moved => continue,
+        }
+    }
+    Err(Error::PackageOp(PackageOpError::Push(
+        "no free timestamp history slot within 32 seconds".to_string(),
+    )))
 }
 
 /// Upload file containing hash of the manifest
@@ -801,6 +816,27 @@ mod tests {
         tag_timestamp(&remote, &manifest_uri, before).await?;
         let key = S3Uri::try_from("s3://b/.quilt/named_packages/foo/bar/-1")?;
         assert!(remote.exists(None, &key).await?);
+        Ok(())
+    }
+
+    /// Distinct revisions with the same timestamp retain separate history slots.
+    #[test(tokio::test)]
+    async fn timestamp_collision_does_not_overwrite_history() -> Res {
+        let remote = MockRemote::default();
+        let first = ManifestUri {
+            bucket: "b".to_string(),
+            namespace: ("foo", "bar").into(),
+            hash: "1".repeat(64),
+            origin: None,
+        };
+        let second = ManifestUri { hash: "2".repeat(64), ..first.clone() };
+        let timestamp = "2024-02-20T16:00:00Z".parse().expect("timestamp");
+        tag_timestamp(&remote, &first, timestamp).await?;
+        tag_timestamp(&remote, &second, timestamp).await?;
+        let first_key = S3Uri::try_from("s3://b/.quilt/named_packages/foo/bar/1708444800")?;
+        let second_key = S3Uri::try_from("s3://b/.quilt/named_packages/foo/bar/1708444801")?;
+        assert_eq!(remote.current(&first_key.to_string()).await?, Some(first.hash.into_bytes()));
+        assert_eq!(remote.current(&second_key.to_string()).await?, Some(second.hash.into_bytes()));
         Ok(())
     }
 
