@@ -110,7 +110,8 @@ pub async fn upload_manifest(
 /// This is the only place a revision's publish time reaches the remote: the
 /// manifest format carries no timestamps (neither `ManifestHeader` nor
 /// `ManifestRow` has a time field), so `.quilt/named_packages/<ns>/<epoch>` is
-/// the registry's revision history.
+/// the registry's revision history. Concurrent tags reserve adjacent second slots;
+/// these are unique history identifiers, not exact wall-clock publish times.
 ///
 /// This client reads back which revisions have one
 /// ([`Remote::published_revisions`]), never the times. So nothing here can
@@ -1188,6 +1189,29 @@ mod tests {
             let result = advance_latest_checked(&remote, &revision(OURS), &LatestSeen::Unreadable).await;
             assert!(result.is_err());
             assert_eq!(latest(&remote).await?, THEIRS);
+            Ok(())
+        }
+
+        #[test(tokio::test)]
+        async fn strict_advance_rejects_missing_etag_without_writing() -> Res {
+            let remote = MockRemote::default();
+            set_latest(&remote, BASE).await?;
+            let seen = LatestSeen::Tagged { uri: revision(BASE), etag: None };
+            assert!(advance_latest_checked(&remote, &revision(OURS), &seen).await.is_err());
+            assert_eq!(latest(&remote).await?, BASE);
+            Ok(())
+        }
+
+        #[test(tokio::test)]
+        async fn strict_advance_succeeds_with_matching_etag() -> Res {
+            let remote = MockRemote::default();
+            set_latest(&remote, BASE).await?;
+            let seen = read_latest(&remote, None, handle()).await?;
+            assert_eq!(
+                advance_latest_checked(&remote, &revision(OURS), &seen).await?,
+                LatestAdvance::Checked
+            );
+            assert_eq!(latest(&remote).await?, OURS);
             Ok(())
         }
 
