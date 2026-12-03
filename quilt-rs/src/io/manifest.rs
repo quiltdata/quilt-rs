@@ -1242,6 +1242,34 @@ mod tests {
             Ok(())
         }
 
+        /// Conditional writes can be denied after the initial read. The
+        /// strict path must propagate the error, never retry unchecked.
+        #[test(tokio::test)]
+        async fn strict_advance_does_not_fall_back_when_conditional_write_denied() -> Res {
+            let remote = MockRemote::default();
+            set_latest(&remote, BASE).await?;
+            let seen = read_latest(&remote, None, handle()).await?;
+            remote.deny_reads(TAG);
+
+            let result = advance_latest_checked(&remote, &revision(OURS), &seen).await;
+            assert!(result.is_err());
+            assert_eq!(remote.current(TAG).await?, Some(BASE.as_bytes().to_vec()));
+            Ok(())
+        }
+
+        #[test(tokio::test)]
+        async fn strict_advance_creates_absent_latest_conditionally() -> Res {
+            let remote = MockRemote::default();
+            let seen = read_latest(&remote, None, handle()).await?;
+            assert_eq!(seen, LatestSeen::Absent);
+            assert_eq!(
+                advance_latest_checked(&remote, &revision(OURS), &seen).await?,
+                LatestAdvance::Checked
+            );
+            assert_eq!(latest(&remote).await?, OURS);
+            Ok(())
+        }
+
         #[test(tokio::test)]
         async fn strict_advance_checks_and_rejects_a_racing_writer() -> Res {
             let remote = MockRemote::default();
