@@ -248,6 +248,42 @@ pub async fn advance_latest(
     Ok(LatestAdvance::Unchecked)
 }
 
+/// Advances `latest` only when its previous state can be verified.
+///
+/// Unlike [`advance_latest`], this operation never falls back to an
+/// unconditional write. It is suitable for callers that require a
+/// concurrency-safe publication guarantee.
+pub async fn advance_latest_checked(
+    remote: &impl Remote,
+    manifest_uri: &ManifestUri,
+    seen: &LatestSeen,
+) -> Res<LatestAdvance> {
+    let condition = match seen {
+        LatestSeen::Absent => WriteCondition::Absent,
+        LatestSeen::Tagged {
+            etag: Some(etag), ..
+        } => WriteCondition::Matches(etag.clone()),
+        LatestSeen::Tagged { etag: None, .. } | LatestSeen::Unreadable => {
+            return Err(Error::PackageOp(PackageOpError::Push(
+                "cannot advance latest safely: its ETag is unavailable".to_string(),
+            )));
+        }
+    };
+    let tag_uri = S3Uri::from(TagUri::latest(manifest_uri));
+    match remote
+        .put_object_if(
+            manifest_uri.origin.as_ref(),
+            &tag_uri,
+            manifest_uri.hash.as_bytes().to_vec(),
+            &condition,
+        )
+        .await?
+    {
+        ConditionalPut::Written => Ok(LatestAdvance::Checked),
+        ConditionalPut::Moved => Ok(latest_after_refusal(remote, manifest_uri, seen).await),
+    }
+}
+
 /// Reads `latest` after S3 refused the conditional write. S3 also refuses an
 /// SDK retry of a write that already landed, so a tag naming `manifest_uri`
 /// counts as written. A tag still naming the revision `seen` read was
@@ -1104,6 +1140,30 @@ mod tests {
                 LatestAdvance::Moved {
                     latest: Some(THEIRS.to_string())
                 }
+            );
+            assert_eq!(latest(&remote).await?, THEIRS);
+            Ok(())
+        }
+
+        #[test(tokio::test)]
+        async fn strict_advance_rejects_unreadable_latest_without_writing() -> Res {
+            let remote = MockRemote::default();
+            set_latest(&remote, THEIRS).await?;
+            let result = advance_latest_checked(&remote, &revision(OURS), &LatestSeen::Unreadable).await;
+            assert!(result.is_err());
+            assert_eq!(latest(&remote).await?, THEIRS);
+            Ok(())
+        }
+
+        #[test(tokio::test)]
+        async fn strict_advance_checks_and_rejects_a_racing_writer() -> Res {
+            let remote = MockRemote::default();
+            set_latest(&remote, BASE).await?;
+            let seen = read_latest(&remote, None, handle()).await?;
+            set_latest(&remote, THEIRS).await?;
+            assert_eq!(
+                advance_latest_checked(&remote, &revision(OURS), &seen).await?,
+                LatestAdvance::Moved { latest: Some(THEIRS.to_string()) }
             );
             assert_eq!(latest(&remote).await?, THEIRS);
             Ok(())
