@@ -115,9 +115,8 @@ pub async fn upload_manifest(
 ///
 /// This client reads back which revisions have one
 /// ([`Remote::published_revisions`]), never the times. So nothing here can
-/// answer "when was revision X published". The value written is the *local*
-/// `CommitState::timestamp` — when the commit was made on the pushing machine,
-/// not when the upload completed.
+/// answer "when was revision X published". The supplied timestamp may be
+/// shifted forward to reserve a free slot; it is not necessarily upload time.
 pub async fn tag_timestamp(
     remote: &impl Remote,
     manifest_uri: &ManifestUri,
@@ -838,6 +837,34 @@ mod tests {
         let second_key = S3Uri::try_from("s3://b/.quilt/named_packages/foo/bar/1708444801")?;
         assert_eq!(remote.current(&first_key.to_string()).await?, Some(first.hash.into_bytes()));
         assert_eq!(remote.current(&second_key.to_string()).await?, Some(second.hash.into_bytes()));
+        Ok(())
+    }
+
+    /// Once every candidate key is occupied, the allocator reports failure
+    /// without overwriting an earlier revision's history pointer.
+    #[test(tokio::test)]
+    async fn timestamp_slots_exhaust_without_overwrite() -> Res {
+        let remote = MockRemote::default();
+        let base = ManifestUri {
+            bucket: "b".to_string(),
+            namespace: ("foo", "bar").into(),
+            hash: "a".repeat(64),
+            origin: None,
+        };
+        let timestamp = "2024-02-20T16:00:00Z".parse().expect("timestamp");
+        for i in 0..32 {
+            let key = S3Uri::try_from(
+                format!("s3://b/.quilt/named_packages/foo/bar/{}", 1708444800 + i).as_str()
+            )?;
+            remote.put_object(None, &key, base.hash.as_bytes().to_vec()).await?;
+        }
+        let newcomer = ManifestUri { hash: "b".repeat(64), ..base.clone() };
+        assert!(tag_timestamp(&remote, &newcomer, timestamp).await.is_err());
+        let first = S3Uri::try_from("s3://b/.quilt/named_packages/foo/bar/1708444800")?;
+        assert_eq!(
+            remote.current(&first.to_string()).await?,
+            Some(base.hash.into_bytes())
+        );
         Ok(())
     }
 
