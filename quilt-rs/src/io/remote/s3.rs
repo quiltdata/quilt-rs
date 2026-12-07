@@ -1194,18 +1194,19 @@ mod tests {
     use reqwest::header::HeaderMap;
     use tempfile::NamedTempFile;
 
-    use crate::fixtures::objects::LESS_THAN_8MB_HASH_B64;
+    use crate::fixtures::objects::MORE_THAN_8MB_HASH_B64;
     use crate::fixtures::objects::ZERO_HASH_B64;
-    use crate::fixtures::objects::less_than_8mb;
+    use crate::fixtures::objects::more_than_8mb;
     use crate::fixtures::objects::zero_bytes;
     use crate::io::storage::LocalStorage;
     use crate::paths::DomainPaths;
 
     #[test(tokio::test)]
     async fn live_write_multipart_upload() -> Res<()> {
-        // Create a temporary file with the test content
+        // Create a temporary file with multi-part (>8 MiB) test content
+        let payload = more_than_8mb();
         let mut temp_file = NamedTempFile::new()?;
-        temp_file.write_all(less_than_8mb())?;
+        temp_file.write_all(&payload)?;
         let temp_path = temp_file.path();
 
         // Set up the S3 client
@@ -1224,7 +1225,7 @@ mod tests {
             S3Uri::try_from("s3://data-yaml-spec-tests/test_quilt_rs/multipart-upload.txt")?;
 
         // Get the file size
-        let size = less_than_8mb().len() as u64;
+        let size = payload.len() as u64;
 
         // Test the upload
         let result = remote
@@ -1239,7 +1240,7 @@ mod tests {
         assert!(uploaded_uri.version.is_some());
 
         // Verify we got a hash back
-        assert_eq!(object_hash.to_string(), LESS_THAN_8MB_HASH_B64);
+        assert_eq!(object_hash.to_string(), MORE_THAN_8MB_HASH_B64);
 
         Ok(())
     }
