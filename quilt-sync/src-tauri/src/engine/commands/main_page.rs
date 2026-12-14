@@ -748,9 +748,6 @@ async fn load_main_page_package(
 /// package is warned-and-skipped, per `package_list.rs:198-206` — one bad
 /// lineage must not blank the whole list.
 pub async fn get_main_page_packages(s: &Services) -> Result<MainPagePackages, String> {
-    if let Some(ds) = &s.dataspace {
-        return super::dataspace::main_page_packages(ds).await;
-    }
     let m = &*s.model;
     let roles = &*s.roles;
     let tracing = &*s.telemetry;
@@ -1082,9 +1079,6 @@ pub async fn refresh_main_page_package(
     s: &Services,
     namespace: String,
 ) -> Result<MainPagePackageRefresh, String> {
-    if let Some(ds) = &s.dataspace {
-        return super::dataspace::refresh_package(ds, &namespace).await;
-    }
     let m = &*s.model;
     let roles = &*s.roles;
     let tracing = &*s.telemetry;
@@ -2326,7 +2320,7 @@ mod tests {
     impl Default for SilentHost {
         fn default() -> Self {
             Self {
-                domain: tokio::sync::Mutex::new(crate::engine::model::mocks::nowhere()),
+                domain: tokio::sync::Mutex::new(quilt::LocalDomain::new(std::path::PathBuf::new())),
             }
         }
     }
@@ -2340,10 +2334,6 @@ mod tests {
 
         fn get_quilt(&self) -> &tokio::sync::Mutex<quilt::LocalDomain> {
             &self.domain
-        }
-
-        fn remote(&self) -> std::sync::Arc<quilt::io::remote::RemoteS3> {
-            crate::engine::model::mocks::nowhere().remote_handle()
         }
 
         async fn get_installed_packages_list(&self) -> Result<Vec<quilt::InstalledPackage>, Error> {
@@ -2406,7 +2396,7 @@ mod tests {
     impl Default for SilentRole {
         fn default() -> Self {
             Self {
-                domain: tokio::sync::Mutex::new(crate::engine::model::mocks::nowhere()),
+                domain: tokio::sync::Mutex::new(quilt::LocalDomain::new(std::path::PathBuf::new())),
             }
         }
     }
@@ -2420,10 +2410,6 @@ mod tests {
 
         fn get_quilt(&self) -> &tokio::sync::Mutex<quilt::LocalDomain> {
             &self.domain
-        }
-
-        fn remote(&self) -> std::sync::Arc<quilt::io::remote::RemoteS3> {
-            crate::engine::model::mocks::nowhere().remote_handle()
         }
 
         async fn get_installed_packages_list(&self) -> Result<Vec<quilt::InstalledPackage>, Error> {

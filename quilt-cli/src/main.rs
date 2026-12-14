@@ -43,15 +43,7 @@ fn main() {
 
 #[tokio::main]
 async fn run() {
-    let command_line: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let mut args = Args::try_parse_with_env(command_line.clone()).unwrap_or_else(|err| err.exit());
-    // Parsed first, so `--help` and a usage error import nothing. A run whose
-    // import falls back is parsed again with the switch off.
-    let on = Box::pin(cli::switch::cutover(&command_line, &mut io::stderr())).await;
-    if !on && cli::switch::from_env() {
-        args = Args::try_parse_switched(command_line, false).unwrap_or_else(|err| err.exit());
-    }
-    cli::switch::settle(on);
+    let args = Args::try_parse_with_env(std::env::args_os()).unwrap_or_else(|err| err.exit());
     let logging = init_logging(
         std::env::var(LOG_ENV).ok().as_deref(),
         args.log_directives(),
@@ -74,10 +66,10 @@ async fn run() {
         Err(err) => Std::Err(err),
     };
 
-    let failed = result.failed();
+    let failed = matches!(&result, Std::Err(_));
     // Below the result, except above a `--json` error, which must stay the
     // last line on stderr.
-    let notice_first = matches!(&result, Std::Err(_)) && matches!(format, cli::Format::Json);
+    let notice_first = failed && matches!(format, cli::Format::Json);
     if notice_first && let Some(line) = update_notice.take().and_then(update_check::Pending::line) {
         update_check::print(&line);
     }

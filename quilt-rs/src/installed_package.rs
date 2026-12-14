@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use tracing::log;
 
 use crate::Error;
-use crate::InstallPackageError;
 use crate::Res;
 use crate::error::LoginError;
 use crate::error::PackageOpError;
@@ -14,7 +13,6 @@ use crate::flow;
 use crate::flow::UserMeta;
 use std::sync::Arc;
 
-use crate::dataspace::contract::Registry;
 use crate::flow::cache_remote_manifest;
 use crate::io::remote::HostChecksums;
 use crate::io::remote::HostConfig;
@@ -28,6 +26,7 @@ use crate::io::remote::fetch_workflows_config;
 use crate::io::remote::resolve_workflow;
 use crate::io::remote::resolve_workflow_from_config;
 use crate::io::storage::LocalStorage;
+use crate::io::storage::LockGuard;
 use crate::io::storage::Storage;
 use crate::lineage;
 use crate::lineage::CommitState;
@@ -37,7 +36,7 @@ use crate::lineage::SyncScope;
 use crate::lineage::UpstreamState;
 use crate::manifest::Manifest;
 use crate::manifest::Workflow;
-use crate::package_lock::PackageLock;
+use crate::package_lock;
 use crate::paths;
 use crate::paths::copy_cached_to_installed;
 use crate::quiltignore;
@@ -164,7 +163,7 @@ impl<S: Storage + Clone, R: Remote> Clone for InstalledPackage<S, R> {
 #[derive(Debug)]
 pub struct LockedPackage<S: Storage = LocalStorage, R: Remote = RemoteS3> {
     package: InstalledPackage<S, R>,
-    held: PackageLock,
+    _held: LockGuard,
 }
 
 impl std::fmt::Display for InstalledPackage {
@@ -182,28 +181,19 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
     /// caller's future, and the CLI's command future then outgrows the
     /// compiler's layout depth limit.
     pub async fn lock(&self) -> Res<LockedPackage<S, R>> {
-        let held = self
-            .lineage
-            .domain()
-            .lock_package(&self.storage, &self.paths, &self.namespace)
-            .await?;
+        let held = package_lock::lock(&self.storage, &self.paths, &self.namespace).await?;
         Ok(LockedPackage {
             package: self.clone(),
-            held,
+            _held: held,
         })
     }
 
     /// [`Self::lock`] without the wait: `None` while another writer holds it.
-    /// On refs, a domain's move on first use still waits.
     pub async fn try_lock(&self) -> Res<Option<LockedPackage<S, R>>> {
-        let held = self
-            .lineage
-            .domain()
-            .try_lock_package(&self.storage, &self.paths, &self.namespace)
-            .await?;
+        let held = package_lock::try_lock(&self.storage, &self.paths, &self.namespace).await?;
         Ok(held.map(|held| LockedPackage {
             package: self.clone(),
-            held,
+            _held: held,
         }))
     }
 
@@ -212,12 +202,9 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
     /// and a missing one made empty would read as every file deleted.
     pub async fn scaffold_paths(&self) -> Res {
         let home = self.lineage.domain_home(&self.storage).await?;
-        let tracks_files = match self.lineage.read(&self.storage).await {
-            Ok((_, lineage)) => !lineage.paths.is_empty(),
-            Err(Error::InstallPackage(InstallPackageError::NotInstalled(_))) => false,
-            Err(err) => return Err(err),
-        };
-        if tracks_files {
+        if let Ok((_, lineage)) = self.lineage.read(&self.storage).await
+            && !lineage.paths.is_empty()
+        {
             return self
                 .paths
                 .scaffold_for_installing_without_package_home(&self.storage, &home, &self.namespace)
@@ -311,15 +298,8 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
                 why,
             });
         }
-        let installed = self.lineage.domain().namespaces(&self.storage).await?;
-        flow::remove_revisions(
-            &self.paths,
-            &self.storage,
-            &installed,
-            &self.namespace,
-            hashes,
-        )
-        .await
+        let domain = self.lineage.read_domain(&self.storage).await?;
+        flow::remove_revisions(&self.paths, &self.storage, &domain, &self.namespace, hashes).await
     }
 
     /// The revisions `lineage`'s remote lists: its catalog's registry, or
@@ -463,7 +443,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
                 .remote_uri
                 .as_ref()
                 .filter(|uri| !uri.bucket.is_empty())
-                .map(|uri| Registry::S3(uri.bucket.clone())),
+                .map(|uri| uri.bucket.clone()),
             package: self.namespace.clone(),
             folder: package_home.to_path_buf(),
         }
@@ -835,11 +815,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.install_paths(paths)).await
     }
 
-    async fn install_paths_unlocked(
-        &self,
-        held: &PackageLock,
-        paths: &[PathBuf],
-    ) -> Res<flow::InstallPathsReport> {
+    async fn install_paths_unlocked(&self, paths: &[PathBuf]) -> Res<flow::InstallPathsReport> {
         self.scaffold_paths().await?;
 
         let (package_home, lineage) = self.lineage.read(&self.storage).await?;
@@ -862,10 +838,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             &paths.iter().collect::<Vec<&PathBuf>>(),
         )
         .await?;
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, lineage).await?;
         Ok(flow::InstallPathsReport {
             paths: lineage.paths,
             ..report
@@ -876,17 +849,10 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.uninstall_paths(paths)).await
     }
 
-    async fn uninstall_paths_unlocked(
-        &self,
-        held: &PackageLock,
-        paths: &Vec<PathBuf>,
-    ) -> Res<LineagePaths> {
+    async fn uninstall_paths_unlocked(&self, paths: &Vec<PathBuf>) -> Res<LineagePaths> {
         let (package_home, lineage) = self.lineage.read(&self.storage).await?;
         let lineage = flow::uninstall_paths(lineage, package_home, &self.storage, paths).await?;
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, lineage).await?;
         Ok(lineage.paths)
     }
 
@@ -901,18 +867,13 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
     /// See [`UserMeta`] for the metadata contract: `Keep` inherits the
     /// previous revision's package-level metadata, `Clear` removes it,
     /// `Set` replaces it.
-    ///
-    /// A local commit is never refused for the remote bucket's workflows: a
-    /// revision inconsistent with them, or whose bucket config cannot be
-    /// read, is recorded, and the returned [`flow::Recorded::warnings`] say
-    /// which. A package with no remote gets no check.
     pub async fn commit(
         &self,
         message: String,
         user_meta: UserMeta,
         workflow: Option<Workflow>,
         host_config_opt: Option<HostConfig>,
-    ) -> Res<flow::Recorded> {
+    ) -> Res<flow::Committed> {
         Box::pin(
             self.lock()
                 .await?
@@ -923,12 +884,11 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
 
     async fn commit_unlocked(
         &self,
-        held: &PackageLock,
         message: String,
         user_meta: UserMeta,
         workflow: Option<Workflow>,
         host_config_opt: Option<HostConfig>,
-    ) -> Res<flow::Recorded> {
+    ) -> Res<flow::Committed> {
         self.scaffold_paths().await?;
 
         let (package_home, lineage) = self.lineage.read(&self.storage).await?;
@@ -944,9 +904,9 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             },
         };
 
-        // Captured before `host_config` moves into the walk: the commit's
-        // workflow check fetches the bucket's config + schemas from the same
-        // origin the workflow was resolved against.
+        // Captured before `host_config` moves into the walk: the commit
+        // gate fetches the workflow's config + schemas from the same origin the
+        // workflow was resolved against.
         let host = host_config.host.clone();
 
         let (lineage, status) = self
@@ -956,17 +916,13 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             .rehash_for_commit(&manifest, &package_home, status, &host_config)
             .await?;
 
-        // A local commit warns, without refusing, when the revision is
-        // inconsistent with its remote bucket's workflows; the push refuses.
-        let (lineage, recorded) = flow::commit(
+        let (lineage, commit) = flow::commit(
             lineage,
             &mut manifest,
             &self.paths,
             &self.storage,
             &*self.remote,
-            flow::WorkflowCheck::Warn {
-                host: host.as_ref(),
-            },
+            host.as_ref(),
             package_home,
             status,
             self.namespace.clone(),
@@ -975,11 +931,8 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             workflow,
         )
         .await?;
-        crate::failpoint::hit("flow.commit.before-lineage");
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
-        Ok(recorded)
+        self.lineage.write(&self.storage, lineage).await?;
+        Ok(commit)
     }
 
     /// Commit any working-directory changes (if any) and push the revision to
@@ -1006,7 +959,6 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
 
     async fn publish_unlocked(
         &self,
-        held: &PackageLock,
         message: String,
         user_meta: UserMeta,
         workflow: Option<Workflow>,
@@ -1072,10 +1024,9 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         };
         let certified_latest = push_result.certified_latest;
         let latest_unchecked = push_result.latest_unchecked;
-        crate::failpoint::hit("flow.push.before-lineage");
         let lineage = self
             .lineage
-            .write_locked(&self.storage, held, push_result.lineage)
+            .write(&self.storage, push_result.lineage)
             .await?;
         let push = PushOutcome {
             manifest_uri: lineage.remote()?.clone(),
@@ -1094,20 +1045,15 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.push(host_config_opt)).await
     }
 
-    async fn push_unlocked(
-        &self,
-        held: &PackageLock,
-        host_config_opt: Option<HostConfig>,
-    ) -> Res<Pushed> {
+    async fn push_unlocked(&self, host_config_opt: Option<HostConfig>) -> Res<Pushed> {
         let (_, lineage) = self.lineage.read(&self.storage).await?;
-        Ok(self.push_from(held, lineage, host_config_opt).await?.0)
+        Ok(self.push_from(lineage, host_config_opt).await?.0)
     }
 
     /// Pushes from the entry the caller read under the lock, and returns the
     /// entry it wrote with the outcome.
     async fn push_from(
         &self,
-        held: &PackageLock,
         lineage: lineage::PackageLineage,
         host_config_opt: Option<HostConfig>,
     ) -> Res<(Pushed, lineage::PackageLineage)> {
@@ -1150,11 +1096,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         .await?;
         let certified_latest = result.certified_latest;
         let latest_unchecked = result.latest_unchecked;
-        crate::failpoint::hit("flow.push.before-lineage");
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, result.lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, result.lineage).await?;
         let outcome = PushOutcome {
             manifest_uri: lineage.remote()?.clone(),
             certified_latest,
@@ -1176,9 +1118,9 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.set_sync_scope(scope)).await
     }
 
-    async fn set_sync_scope_unlocked(&self, held: &PackageLock, scope: SyncScope) -> Res<()> {
+    async fn set_sync_scope_unlocked(&self, scope: SyncScope) -> Res<()> {
         self.lineage
-            .edit_locked(&self.storage, held, |l| l.sync_scope = scope)
+            .edit(&self.storage, |l| l.sync_scope = scope)
             .await?;
         Ok(())
     }
@@ -1190,19 +1132,14 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.keep(scope, download)).await
     }
 
-    async fn keep_unlocked(
-        &self,
-        held: &PackageLock,
-        scope: SyncScope,
-        download: bool,
-    ) -> Res<KeepReport> {
-        self.set_sync_scope_unlocked(held, scope).await?;
+    async fn keep_unlocked(&self, scope: SyncScope, download: bool) -> Res<KeepReport> {
+        self.set_sync_scope_unlocked(scope).await?;
         let kept = self.kept_unlocked().await?;
         if !download || kept.outstanding == 0 {
             return Ok(kept);
         }
         let backlog = self.backlog().await?;
-        let report = self.install_paths_unlocked(held, &backlog).await?;
+        let report = self.install_paths_unlocked(&backlog).await?;
         Ok(KeepReport {
             scope: kept.scope,
             downloaded: backlog
@@ -1298,7 +1235,6 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
 
     async fn pull_unlocked(
         &self,
-        held: &PackageLock,
         host_config_opt: Option<HostConfig>,
         scope: SyncScope,
     ) -> Res<flow::Pulled> {
@@ -1329,9 +1265,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         // Nothing to pull, but the lineage still carries the `latest_hash` the
         // tag read refreshed.
         let Some(snapshot) = snapshot else {
-            self.lineage
-                .write_locked(&self.storage, held, lineage)
-                .await?;
+            self.lineage.write(&self.storage, lineage).await?;
             return Ok(flow::Pulled::UpToDate);
         };
         let (lineage, pulled) = flow::pull(
@@ -1346,19 +1280,11 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             scope,
         )
         .await?;
-        crate::failpoint::hit("flow.pull.before-lineage");
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        self.lineage.write(&self.storage, lineage).await?;
         Ok(pulled)
     }
 
-    async fn move_to_unlocked(
-        &self,
-        held: &PackageLock,
-        target: ManifestUri,
-        scope: SyncScope,
-    ) -> Res<flow::Pulled> {
+    async fn move_to_unlocked(&self, target: ManifestUri, scope: SyncScope) -> Res<flow::Pulled> {
         self.scaffold_paths().await?;
 
         let (package_home, mut lineage) = self.lineage.read(&self.storage).await?;
@@ -1401,9 +1327,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             scope,
         )
         .await?;
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        self.lineage.write(&self.storage, lineage).await?;
         Ok(pulled)
     }
 
@@ -1574,23 +1498,20 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.certify_latest()).await
     }
 
-    async fn certify_latest_unlocked(&self, held: &PackageLock) -> Res<ManifestUri> {
+    async fn certify_latest_unlocked(&self) -> Res<ManifestUri> {
         let (_, lineage) = self.lineage.read(&self.storage).await?;
 
         // Push first so the hash we tag exists on remote, under the lock this
         // call already holds, and carry on from the entry the push wrote.
         let lineage = if lineage.commit.is_some() {
-            self.push_from(held, lineage, None).await?.1
+            self.push_from(lineage, None).await?.1
         } else {
             lineage
         };
 
         let pushed_manifest_uri = lineage.remote()?.clone();
         let lineage = flow::certify_latest(lineage, &*self.remote, pushed_manifest_uri).await?;
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, lineage).await?;
         Ok(lineage.remote()?.clone())
     }
 
@@ -1598,7 +1519,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.reset_to_latest()).await
     }
 
-    async fn reset_to_latest_unlocked(&self, held: &PackageLock) -> Res<ManifestUri> {
+    async fn reset_to_latest_unlocked(&self) -> Res<ManifestUri> {
         self.scaffold_paths().await?;
 
         let (package_home, lineage) = self.lineage.read(&self.storage).await?;
@@ -1617,10 +1538,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             self.namespace.clone(),
         )
         .await?;
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, lineage).await?;
         Ok(lineage.remote()?.clone())
     }
 
@@ -1634,7 +1552,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.undo_commit()).await
     }
 
-    async fn undo_commit_unlocked(&self, held: &PackageLock) -> Res<CommitState> {
+    async fn undo_commit_unlocked(&self) -> Res<CommitState> {
         self.scaffold_paths().await?;
 
         let (package_home, lineage) = self.lineage.read(&self.storage).await?;
@@ -1657,9 +1575,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             self.namespace.clone(),
         )
         .await?;
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        self.lineage.write(&self.storage, lineage).await?;
         Ok(commit)
     }
 
@@ -1674,7 +1590,6 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
 
     async fn set_remote_unlocked(
         &self,
-        held: &PackageLock,
         bucket: String,
         origin: Option<Host>,
         workflow: WorkflowIntent,
@@ -1722,7 +1637,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         // decides what, if anything, is saved.
         if lineage.commit.is_some() {
             return match self
-                .recommit_for_remote(held, lineage.clone(), origin, bucket, workflow)
+                .recommit_for_remote(lineage.clone(), origin, bucket, workflow)
                 .await
             {
                 Ok(()) => Ok(SetRemoteOutcome::default()),
@@ -1735,9 +1650,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
                     // A resolution or transient failure (e.g. not logged in
                     // yet, or an unknown workflow id): persist the remote so
                     // the user can fix the problem and retry.
-                    self.lineage
-                        .write_locked(&self.storage, held, lineage)
-                        .await?;
+                    self.lineage.write(&self.storage, lineage).await?;
                     if explicit_workflow {
                         // The remote is persisted, but the chosen workflow
                         // could not be applied. Fail loudly so the user can
@@ -1769,9 +1682,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         }
 
         // No local commit — nothing to recommit or validate.
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        self.lineage.write(&self.storage, lineage).await?;
 
         Ok(SetRemoteOutcome::default())
     }
@@ -1784,11 +1695,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
         Box::pin(self.lock().await?.change_catalog(origin)).await
     }
 
-    async fn change_catalog_unlocked(
-        &self,
-        held: &PackageLock,
-        origin: Option<Host>,
-    ) -> Res<ManifestUri> {
+    async fn change_catalog_unlocked(&self, origin: Option<Host>) -> Res<ManifestUri> {
         let (_, mut lineage) = self.lineage.read(&self.storage).await?;
         let Some(remote) = lineage.remote_uri.as_mut().filter(|r| !r.bucket.is_empty()) else {
             return Err(Error::PackageOp(PackageOpError::Package(
@@ -1799,16 +1706,12 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             return Ok(remote.clone());
         }
         remote.origin = origin;
-        let lineage = self
-            .lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        let lineage = self.lineage.write(&self.storage, lineage).await?;
         Ok(lineage.remote()?.clone())
     }
 
     async fn recommit_for_remote(
         &self,
-        held: &PackageLock,
         lineage: lineage::PackageLineage,
         host: Option<Host>,
         bucket: String,
@@ -1854,9 +1757,7 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             workflows_config.as_ref(),
         )
         .await?;
-        self.lineage
-            .write_locked(&self.storage, held, lineage)
-            .await?;
+        self.lineage.write(&self.storage, lineage).await?;
         Ok(())
     }
 
@@ -1883,42 +1784,6 @@ impl<S: Storage + Clone + Sync, R: Remote> InstalledPackage<S, R> {
             return Ok(None);
         };
         resolve_workflow(&*self.remote, origin.as_ref(), intent, &config_uri).await
-    }
-
-    /// [`Self::resolve_workflow`] for a local commit, which a workflows config
-    /// that cannot be read does not refuse: the revision then carries no
-    /// workflow, and the warning to add with [`flow::Recorded::with_unchecked`]
-    /// says it went unchecked, even if the commit's own check reads the config.
-    /// A missing session still fails, and so does anything resolving the
-    /// workflow against a config that was read, such as a missing schema.
-    pub async fn resolve_workflow_for_commit(
-        &self,
-        intent: WorkflowIntent,
-    ) -> Res<(Option<Workflow>, Option<flow::WorkflowWarning>)> {
-        let Some((origin, config_uri)) = self.workflows_config_location().await? else {
-            return Ok((None, None));
-        };
-        let (config, parsed) =
-            match fetch_workflows_config(&*self.remote, origin.as_ref(), &config_uri).await {
-                Ok(fetched) => fetched,
-                Err(err @ Error::Login(_)) => return Err(err),
-                Err(err) => {
-                    let unchecked = flow::WorkflowWarning::Unchecked {
-                        bucket: config_uri.bucket,
-                        reason: err.to_string(),
-                    };
-                    return Ok((None, Some(unchecked)));
-                }
-            };
-        let workflow = resolve_workflow_from_config(
-            &*self.remote,
-            origin.as_ref(),
-            intent,
-            config,
-            parsed.as_ref(),
-        )
-        .await?;
-        Ok((workflow, None))
     }
 
     /// Fetch and parse the bucket's `.quilt/workflows/config.yml` for this
@@ -2007,13 +1872,11 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
     }
 
     pub async fn install_paths(&self, paths: &[PathBuf]) -> Res<flow::InstallPathsReport> {
-        self.package.install_paths_unlocked(&self.held, paths).await
+        self.package.install_paths_unlocked(paths).await
     }
 
     pub async fn uninstall_paths(&self, paths: &Vec<PathBuf>) -> Res<LineagePaths> {
-        self.package
-            .uninstall_paths_unlocked(&self.held, paths)
-            .await
+        self.package.uninstall_paths_unlocked(paths).await
     }
 
     pub async fn commit(
@@ -2022,9 +1885,9 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
         user_meta: UserMeta,
         workflow: Option<Workflow>,
         host_config_opt: Option<HostConfig>,
-    ) -> Res<flow::Recorded> {
+    ) -> Res<flow::Committed> {
         self.package
-            .commit_unlocked(&self.held, message, user_meta, workflow, host_config_opt)
+            .commit_unlocked(message, user_meta, workflow, host_config_opt)
             .await
     }
 
@@ -2041,33 +1904,20 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
         status_opt: Option<InstalledPackageStatus>,
     ) -> Res<PublishOutcome> {
         self.package
-            .publish_unlocked(
-                &self.held,
-                message,
-                user_meta,
-                workflow,
-                host_config_opt,
-                status_opt,
-            )
+            .publish_unlocked(message, user_meta, workflow, host_config_opt, status_opt)
             .await
     }
 
     pub async fn push(&self, host_config_opt: Option<HostConfig>) -> Res<Pushed> {
-        self.package
-            .push_unlocked(&self.held, host_config_opt)
-            .await
+        self.package.push_unlocked(host_config_opt).await
     }
 
     pub async fn set_sync_scope(&self, scope: SyncScope) -> Res<()> {
-        self.package
-            .set_sync_scope_unlocked(&self.held, scope)
-            .await
+        self.package.set_sync_scope_unlocked(scope).await
     }
 
     pub async fn keep(&self, scope: SyncScope, download: bool) -> Res<KeepReport> {
-        self.package
-            .keep_unlocked(&self.held, scope, download)
-            .await
+        self.package.keep_unlocked(scope, download).await
     }
 
     pub async fn kept(&self) -> Res<KeepReport> {
@@ -2094,9 +1944,7 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
         host_config_opt: Option<HostConfig>,
         scope: SyncScope,
     ) -> Res<flow::Pulled> {
-        self.package
-            .pull_unlocked(&self.held, host_config_opt, scope)
-            .await
+        self.package.pull_unlocked(host_config_opt, scope).await
     }
 
     /// Moves a copy whose pushed revision `target` already holds onto
@@ -2105,21 +1953,19 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
     /// at one of them refuses the whole move with a
     /// [`PackageOpError::PullConflict`]. Any other local change is kept.
     pub async fn move_to(&self, target: ManifestUri, scope: SyncScope) -> Res<flow::Pulled> {
-        self.package
-            .move_to_unlocked(&self.held, target, scope)
-            .await
+        self.package.move_to_unlocked(target, scope).await
     }
 
     pub async fn certify_latest(&self) -> Res<ManifestUri> {
-        self.package.certify_latest_unlocked(&self.held).await
+        self.package.certify_latest_unlocked().await
     }
 
     pub async fn reset_to_latest(&self) -> Res<ManifestUri> {
-        self.package.reset_to_latest_unlocked(&self.held).await
+        self.package.reset_to_latest_unlocked().await
     }
 
     pub async fn undo_commit(&self) -> Res<CommitState> {
-        self.package.undo_commit_unlocked(&self.held).await
+        self.package.undo_commit_unlocked().await
     }
 
     pub async fn set_remote(
@@ -2129,20 +1975,14 @@ impl<S: Storage + Clone + Sync, R: Remote> LockedPackage<S, R> {
         workflow: WorkflowIntent,
     ) -> Res<SetRemoteOutcome> {
         self.package
-            .set_remote_unlocked(&self.held, bucket, origin, workflow)
+            .set_remote_unlocked(bucket, origin, workflow)
             .await
     }
 
     pub async fn change_catalog(&self, origin: Option<Host>) -> Res<ManifestUri> {
-        self.package
-            .change_catalog_unlocked(&self.held, origin)
-            .await
+        self.package.change_catalog_unlocked(origin).await
     }
 }
-
-/// The store the package-flow suites keep their fixtures' lineage in.
-#[cfg(test)]
-const BACKEND: lineage::LineageStore = lineage::LineageStore::Refs;
 
 #[cfg(test)]
 mod change_catalog_tests;
@@ -2168,7 +2008,5 @@ mod set_remote_tests;
 mod stat_cache_tests;
 #[cfg(test)]
 mod sync_flow_tests;
-#[cfg(test)]
-mod tracked_set_tests;
 #[cfg(test)]
 mod unreachable_host_tests;

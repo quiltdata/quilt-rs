@@ -25,7 +25,7 @@ fn model(walks: usize, reuses: usize, lineage_kept: bool) -> MockQuiltModel {
     let mut model = MockQuiltModel::new();
     model.expect_get_installed_packages_list().returning(|| {
         Ok(vec![
-            crate::engine::model::mocks::nowhere()
+            quilt::LocalDomain::new(std::path::PathBuf::new())
                 .create_installed_package(("acme", "demo").into()),
         ])
     });
@@ -37,7 +37,7 @@ fn model(walks: usize, reuses: usize, lineage_kept: bool) -> MockQuiltModel {
         .returning(|p| Ok(Some(p.namespace.clone())));
     model.expect_get_installed_package().returning(|_| {
         Ok(Some(
-            crate::engine::model::mocks::nowhere()
+            quilt::LocalDomain::new(std::path::PathBuf::new())
                 .create_installed_package(("acme", "demo").into()),
         ))
     });

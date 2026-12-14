@@ -28,15 +28,6 @@ mod object;
 mod s3;
 mod workflow;
 
-/// What a remote that does not do `what` answers.
-fn unsupported(what: &str) -> Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!("this remote cannot {what}"),
-    )
-    .into()
-}
-
 /// Render an S3 SDK error into a short, diagnosable string.
 ///
 /// Three tiers, in order of preference:
@@ -163,28 +154,6 @@ pub trait ObjectsStream: Stream<Item = StreamItem> {}
 
 impl<T: Stream<Item = StreamItem>> ObjectsStream for T {}
 
-/// One revision a registry lists for a package.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishedRevision {
-    /// Top hash of the revision's manifest.
-    pub hash: String,
-    /// When its pointer under `.quilt/named_packages/` says it was made,
-    /// where the listing says.
-    pub modified: Option<jiff::Timestamp>,
-    /// Its commit message, where the listing gives it.
-    pub message: Option<String>,
-}
-
-impl From<String> for PublishedRevision {
-    fn from(hash: String) -> Self {
-        Self {
-            hash,
-            modified: None,
-            message: None,
-        }
-    }
-}
-
 /// This trait encapsulates the S3 operations that Quilt needs to perform.
 pub trait Remote {
     /// Checks if object exists
@@ -257,25 +226,6 @@ pub trait Remote {
         namespace: &Namespace,
     ) -> impl Future<Output = Res<Vec<String>>> + Send;
 
-    /// [`Remote::published_revisions`], with each revision's time and
-    /// message where the listing gives them: a timestamped pointer names its
-    /// time, and `host`'s registry answers both. By default, the hashes
-    /// alone.
-    fn published_revision_history(
-        &self,
-        host: Option<&Host>,
-        bucket: &str,
-        namespace: &Namespace,
-    ) -> impl Future<Output = Res<Vec<PublishedRevision>>> + Send
-    where
-        Self: Sync,
-    {
-        async move {
-            let hashes = self.published_revisions(host, bucket, namespace).await?;
-            Ok(hashes.into_iter().map(PublishedRevision::from).collect())
-        }
-    }
-
     /// The hashes of the manifests in `bucket`'s registry whose names start
     /// with `prefix`: the objects `.quilt/packages/<prefix>*`, whatever
     /// package they belong to, as quilt3 reads its registry. Asked of S3 on
@@ -288,46 +238,6 @@ pub trait Remote {
         bucket: &str,
         prefix: &str,
     ) -> impl Future<Output = Res<Vec<String>>> + Send;
-
-    /// Every package in `bucket`'s registry whose `latest` names a top hash,
-    /// with that hash. Asks `host`'s registry, in one paged query of its
-    /// search index. With no host, or where that search fails or cannot
-    /// list the bucket whole, lists the folders under `.quilt/named_packages/`, on
-    /// `host`'s credentials or this computer's AWS ones, and reads each
-    /// one's `latest`. Unsorted; an error if a listing or a read fails,
-    /// never a short list.
-    fn latest_hashes(
-        &self,
-        host: Option<&Host>,
-        bucket: &str,
-    ) -> impl Future<Output = Res<Vec<(Namespace, String)>>> + Send;
-
-    /// Each tag of `namespace` in `bucket`'s registry, the objects under
-    /// `.quilt/named_packages/<namespace>/`, `latest` among them, by name,
-    /// with the hash it holds. Listed in S3 on `host`'s credentials, or this
-    /// computer's AWS ones with no host. Empty for a package never pushed;
-    /// an error if the listing or a read fails partway, never a short list.
-    /// A remote that cannot list them says so.
-    fn package_tags(
-        &self,
-        host: Option<&Host>,
-        bucket: &str,
-        namespace: &Namespace,
-    ) -> impl Future<Output = Res<Vec<(String, String)>>> + Send {
-        let _ = (host, bucket, namespace);
-        std::future::ready(Err(unsupported("list a package's tags")))
-    }
-
-    /// Deletes the object `s3_uri`; one already gone is no error. A remote
-    /// that cannot delete says so.
-    fn delete_object(
-        &self,
-        host: Option<&Host>,
-        s3_uri: &S3Uri,
-    ) -> impl Future<Output = Res> + Send {
-        let _ = (host, s3_uri);
-        std::future::ready(Err(unsupported("delete an object")))
-    }
 
     /// Drop any cached clients (and their in-memory credentials) for the
     /// given `host`, or for all hosts when `None`. Lets callers invalidate

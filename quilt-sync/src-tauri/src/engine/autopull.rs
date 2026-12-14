@@ -280,7 +280,6 @@ impl Watcher {
         last_change: last_change::LastChange,
         action_needed: Arc<ActionNeeded>,
         outside: Arc<crate::engine::record::Outside>,
-        dataspace: Option<Arc<crate::engine::dataspace::Dataspace>>,
     ) -> (Self, watch::Receiver<SyncTrayStatus>) {
         let (tx, rx) = watch::channel(SyncTrayStatus::default());
         let aggregator = Arc::new(SyncTrayAggregator::new(tx));
@@ -311,27 +310,24 @@ impl Watcher {
             last_change,
             tasks,
         });
-        // The ref engine's own walk and timer; the dataspace engine has its runner.
-        if dataspace.is_none() {
-            // Its own task: a package whose catalog is slow to answer its host
-            // config must not hold back the loop.
-            let walk_inner = Arc::clone(&inner);
-            let walk_model = Arc::clone(&model);
-            crate::engine::events::spawn(async move {
-                Box::pin(walk_every_package(&*walk_model, &walk_inner)).await;
-            });
-            let timer_inner = Arc::clone(&inner);
-            let timer_model = Arc::clone(&model);
-            let timer_roles = Arc::clone(&roles);
-            crate::engine::events::spawn(async move {
-                Box::pin(publish_timer::run(
-                    &*timer_model,
-                    &timer_roles,
-                    &timer_inner,
-                ))
-                .await;
-            });
-        }
+        // Its own task: a package whose catalog is slow to answer its host
+        // config must not hold back the loop.
+        let walk_inner = Arc::clone(&inner);
+        let walk_model = Arc::clone(&model);
+        crate::engine::events::spawn(async move {
+            Box::pin(walk_every_package(&*walk_model, &walk_inner)).await;
+        });
+        let timer_inner = Arc::clone(&inner);
+        let timer_model = Arc::clone(&model);
+        let timer_roles = Arc::clone(&roles);
+        crate::engine::events::spawn(async move {
+            Box::pin(publish_timer::run(
+                &*timer_model,
+                &timer_roles,
+                &timer_inner,
+            ))
+            .await;
+        });
         let task_inner = Arc::clone(&inner);
         crate::engine::events::spawn(async move {
             loop {
@@ -346,23 +342,6 @@ impl Watcher {
                 tokio::time::sleep(cadence).await;
                 let _passes = task_inner.clocks.passes.lock().await;
                 task_inner.aggregator.note_tick_started();
-                // With the dataspace engine on, its runner ticks in place of
-                // the ref engine's: the Domain's dataspaces on autosync, each
-                // entry as its access says.
-                if let Some(ds) = &dataspace {
-                    let (pull, push) = {
-                        let settings = task_inner.settings.read().await;
-                        (settings.pull.enabled, settings.push.enabled)
-                    };
-                    match Box::pin(crate::engine::dataspace::autosync::tick(ds, pull, push)).await {
-                        Ok(_) => task_inner.aggregator.note_tick_ended_ok(),
-                        Err(err) => {
-                            warn!("autosync: dataspace tick error: {err}");
-                            task_inner.aggregator.note_tick_ended_err();
-                        }
-                    }
-                    continue;
-                }
                 // Box the tick future: it is the largest in the app and lives
                 // on the spawn task's stack across every iteration of this
                 // loop, so it exceeds the `large_futures` budget. See
@@ -926,13 +905,15 @@ mod tests {
                 Ok(listed
                     .iter()
                     .map(|ns| {
-                        crate::engine::model::mocks::nowhere().create_installed_package(ns.clone())
+                        crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
+                            .create_installed_package(ns.clone())
                     })
                     .collect())
             });
         model.expect_get_installed_package().returning(|ns| {
             Ok(Some(
-                crate::engine::model::mocks::nowhere().create_installed_package(ns.clone()),
+                crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
+                    .create_installed_package(ns.clone()),
             ))
         });
         model
@@ -972,13 +953,14 @@ mod tests {
         let mut model = crate::engine::model::MockQuiltModel::new();
         model.expect_get_installed_packages_list().returning(|| {
             Ok(vec![
-                crate::engine::model::mocks::nowhere()
+                crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
                     .create_installed_package(("acme", "demo").into()),
             ])
         });
         model.expect_get_installed_package().returning(|ns| {
             Ok(Some(
-                crate::engine::model::mocks::nowhere().create_installed_package(ns.clone()),
+                crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
+                    .create_installed_package(ns.clone()),
             ))
         });
         model
@@ -1015,7 +997,9 @@ mod tests {
     impl SlowWalks {
         fn new(count: usize) -> Self {
             Self {
-                quilt: tokio::sync::Mutex::new(crate::engine::model::mocks::nowhere()),
+                quilt: tokio::sync::Mutex::new(crate::engine::quilt::LocalDomain::new(
+                    std::path::PathBuf::new(),
+                )),
                 packages: (0..count)
                     .map(|i| ("acme", format!("pkg{i}").as_str()).into())
                     .collect(),
@@ -1025,7 +1009,8 @@ mod tests {
         }
 
         fn package(namespace: &Namespace) -> crate::engine::quilt::InstalledPackage {
-            crate::engine::model::mocks::nowhere().create_installed_package(namespace.clone())
+            crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
+                .create_installed_package(namespace.clone())
         }
     }
 
@@ -1038,10 +1023,6 @@ mod tests {
 
         fn get_quilt(&self) -> &tokio::sync::Mutex<crate::engine::quilt::LocalDomain> {
             &self.quilt
-        }
-
-        fn remote(&self) -> Arc<crate::engine::quilt::io::remote::RemoteS3> {
-            crate::engine::model::mocks::nowhere().remote_handle()
         }
 
         async fn get_installed_packages_list(
@@ -1333,7 +1314,8 @@ mod tests {
         let mut model = crate::engine::model::MockQuiltModel::new();
         model.expect_get_installed_package().returning(|ns| {
             Ok(Some(
-                crate::engine::model::mocks::nowhere().create_installed_package(ns.clone()),
+                crate::engine::quilt::LocalDomain::new(std::path::PathBuf::new())
+                    .create_installed_package(ns.clone()),
             ))
         });
         model

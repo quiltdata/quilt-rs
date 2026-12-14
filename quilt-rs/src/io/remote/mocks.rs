@@ -11,7 +11,6 @@ use crate::Error;
 use crate::error::FsError;
 use crate::error::S3Error;
 use crate::error::S3ErrorKind;
-use crate::flow::list_dirs;
 use crate::io::remote::ConditionalPut;
 use crate::io::remote::HostConfig;
 use crate::io::remote::RemoteObjectStream;
@@ -25,7 +24,6 @@ use quilt_uri::Host;
 use quilt_uri::Namespace;
 use quilt_uri::S3Uri;
 use quilt_uri::is_top_hash;
-use quilt_uri::paths::TAGS_PREFIX;
 use quilt_uri::paths::get_manifest_key;
 use quilt_uri::paths::tag_key;
 use sha2::Digest;
@@ -77,20 +75,6 @@ impl Gate {
 }
 
 impl MockRemote {
-    /// A remote whose objects are kept in `root`, which every `MockRemote` at
-    /// the same `root` shares, in this process or another.
-    #[cfg(test)]
-    pub(crate) fn at(root: std::path::PathBuf) -> Self {
-        Self {
-            storage: MockStorage {
-                temp_dir: crate::io::storage::mocks::Root::Shared(root),
-            },
-            get_object_calls: Arc::default(),
-            parked: Arc::default(),
-            unreadable: Arc::default(),
-        }
-    }
-
     /// How many times `get_object_stream` was called for `uri`.
     ///
     /// # Panics
@@ -124,9 +108,9 @@ impl MockRemote {
     }
 
     /// Refuses reads of `uri` as S3 refuses a role without read access to
-    /// it: `exists`, `get_object_stream` and the conditional `put_object_if`,
-    /// which S3 evaluates against the object, are denied, and a plain
-    /// `put_object` still writes.
+    /// it: `get_object_stream` and the conditional `put_object_if`, which S3
+    /// evaluates against the object, are denied, and a plain `put_object`
+    /// still writes.
     ///
     /// # Panics
     ///
@@ -198,9 +182,6 @@ impl Remote for MockRemote {
     async fn exists(&self, _host: Option<&Host>, s3_uri: &S3Uri) -> Res<bool> {
         let key = s3_uri.to_string();
         log::debug!("Mocking {key} exists request");
-        if let Some(err) = self.denied(&key) {
-            return Err(err);
-        }
         Ok(self.storage.exists(storage_path(&key)).await)
     }
 
@@ -368,35 +349,6 @@ impl Remote for MockRemote {
         Ok(hashes)
     }
 
-    /// [`MockRemote::published_revisions`], each with the time its pointer
-    /// is named for.
-    async fn published_revision_history(
-        &self,
-        _host: Option<&Host>,
-        bucket: &str,
-        namespace: &Namespace,
-    ) -> Res<Vec<super::PublishedRevision>> {
-        let dir = format!("s3://{bucket}/{}", tag_key(namespace, ""));
-        if !self.storage.exists(storage_path(&dir)).await {
-            return Ok(Vec::new());
-        }
-        let mut entries = self.storage.read_dir(storage_path(&dir)).await?;
-        let mut revisions = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(modified) = super::s3::pointer_time(&name, "") else {
-                continue;
-            };
-            let pointer = tokio::fs::read_to_string(entry.path()).await?;
-            revisions.push(super::PublishedRevision {
-                hash: pointer.trim().to_string(),
-                modified: Some(modified),
-                message: None,
-            });
-        }
-        Ok(revisions)
-    }
-
     /// The names under `<bucket>/.quilt/packages/` that start with `prefix`
     /// and are a whole top hash, as `put_object` stored them.
     async fn manifest_hashes_with_prefix(
@@ -422,87 +374,6 @@ impl Remote for MockRemote {
             }
         }
         Ok(hashes)
-    }
-
-    /// Each `<bucket>/.quilt/named_packages/<owner>/<name>/latest` that
-    /// `put_object` stored, with the top hash it holds. One that
-    /// [`MockRemote::deny_reads`] refuses fails the listing.
-    async fn latest_hashes(
-        &self,
-        _host: Option<&Host>,
-        bucket: &str,
-    ) -> Res<Vec<(Namespace, String)>> {
-        let root = format!("s3://{bucket}/{TAGS_PREFIX}");
-        log::debug!("Mocking {root} latest listing");
-        let mut latest = Vec::new();
-        for owner in list_dirs(&self.storage, Path::new(&storage_path(&root))).await? {
-            for package in list_dirs(&self.storage, &owner).await? {
-                let name = |dir: &Path| {
-                    dir.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                let Ok(namespace) =
-                    Namespace::try_from(format!("{}/{}", name(&owner), name(&package)))
-                else {
-                    continue;
-                };
-                let pointer = format!("s3://{bucket}/{}", tag_key(&namespace, "latest"));
-                if let Some(err) = self.denied(&pointer) {
-                    return Err(err);
-                }
-                let Some(bytes) = self.current(&pointer).await? else {
-                    continue;
-                };
-                let hash = String::from_utf8_lossy(&bytes).into_owned();
-                if is_top_hash(&hash) {
-                    latest.push((namespace, hash));
-                }
-            }
-        }
-        Ok(latest)
-    }
-
-    /// Each file `put_object` stored under
-    /// `<bucket>/.quilt/named_packages/<namespace>/`, by name, with what it
-    /// holds.
-    async fn package_tags(
-        &self,
-        _host: Option<&Host>,
-        bucket: &str,
-        namespace: &Namespace,
-    ) -> Res<Vec<(String, String)>> {
-        let dir = format!("s3://{bucket}/{}", tag_key(namespace, ""));
-        log::debug!("Mocking {dir} tag listing");
-        if !self.storage.exists(storage_path(&dir)).await {
-            return Ok(Vec::new());
-        }
-        let mut entries = self.storage.read_dir(storage_path(&dir)).await?;
-        let mut tags = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            if !entry.file_type().await?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(bytes) = self.current(&format!("{dir}{name}")).await? else {
-                continue;
-            };
-            tags.push((name, String::from_utf8_lossy(&bytes).trim().to_string()));
-        }
-        Ok(tags)
-    }
-
-    async fn delete_object(&self, _host: Option<&Host>, s3_uri: &S3Uri) -> Res {
-        let key = s3_uri.to_string();
-        log::debug!("Mocking {key} delete request");
-        if let Some(err) = self.denied(&key) {
-            return Err(err);
-        }
-        match self.storage.remove_file(storage_path(&key)).await {
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
-            _ => Ok(()),
-        }
     }
 }
 

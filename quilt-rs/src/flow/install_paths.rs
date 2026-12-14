@@ -239,11 +239,7 @@ async fn holds(storage: &impl Storage, working_dest: &Path, row: ManifestRow) ->
 /// that moved during the hash counts as an edit, and so does a file that was
 /// there when the check began and is gone by its end, as an editor that moves
 /// the old file aside before writing the new one leaves it.
-pub(crate) async fn edited(
-    storage: &impl Storage,
-    working_dest: &Path,
-    row: &ManifestRow,
-) -> Res<bool> {
+async fn edited(storage: &impl Storage, working_dest: &Path, row: &ManifestRow) -> Res<bool> {
     let modified = || async {
         match storage.modified_timestamp(working_dest).await {
             Ok(at) => Ok(Some(at)),
@@ -585,7 +581,7 @@ pub async fn install_paths(
 /// Sorted by those names, a path that is also a folder comes right before one
 /// of the paths inside it, and a repeated path right before its twin, so
 /// comparing neighbours is enough.
-pub(crate) fn refuse_clashing_local_paths(rows: &[ManifestRow]) -> Res {
+pub(super) fn refuse_clashing_local_paths(rows: &[ManifestRow]) -> Res {
     let mut local: Vec<(Vec<Component>, &LogicalKey)> = rows
         .iter()
         .map(|row| {

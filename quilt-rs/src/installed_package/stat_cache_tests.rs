@@ -138,7 +138,7 @@ async fn a_walk_reads_the_stat_cache_of_its_bucket_and_folder() -> Res {
         .await?;
     cached
         .plant_lie(&FolderKey {
-            registry: Some(Registry::S3("bucket-a".to_string())),
+            registry: Some("bucket-a".to_string()),
             package: namespace,
             folder: cached.temp_dir.path().join("demo/cached"),
         })
