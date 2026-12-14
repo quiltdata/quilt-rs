@@ -18,7 +18,6 @@ use super::older_revision_tests::publish_manifest;
 use super::older_revision_tests::publish_row;
 
 use crate::io::remote::mocks::MockRemote;
-use crate::lineage::DomainLineageIo;
 use crate::lineage::UpstreamState;
 use crate::paths::DomainPaths;
 use quilt_uri::S3Uri;
@@ -36,9 +35,7 @@ impl Client {
     async fn new(bucket: &Arc<MockRemote>) -> Res<Self> {
         let (paths, paths_dir) = DomainPaths::from_temp_dir()?;
         let home_dir = tempfile::TempDir::new()?;
-        let lineage = DomainLineageIo::new(paths.clone());
-        let domain =
-            crate::LocalDomain::with_parts(paths, lineage, LocalStorage::new(), Arc::clone(bucket));
+        let domain = crate::LocalDomain::with_parts(paths, LocalStorage::new(), Arc::clone(bucket));
         domain.set_home(home_dir.path()).await?;
         Ok(Self {
             domain,

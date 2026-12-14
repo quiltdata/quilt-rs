@@ -491,8 +491,7 @@ mod tests {
     }
 
     /// Push refuses a revision whose workflow's schema is invalid, before any
-    /// bytes reach the remote. A local commit records such a revision with an
-    /// `Unchecked` warning; push is where it stops.
+    /// bytes reach the remote.
     #[test(tokio::test)]
     async fn test_push_refuses_an_invalid_schema_and_uploads_nothing() -> Res {
         let paths = paths::DomainPaths::new(std::path::absolute("/foo")?);

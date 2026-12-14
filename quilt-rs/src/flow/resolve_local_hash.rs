@@ -96,7 +96,7 @@ mod tests {
     use crate::flow::create;
     use crate::flow::list_revisions;
     use crate::io::storage::LocalStorage;
-    use crate::lineage::Home;
+    use crate::lineage::DomainLineage;
     use crate::paths::DomainPaths;
 
     /// Two revisions that share their first eight characters.
@@ -320,13 +320,12 @@ mod tests {
 
     #[test(tokio::test)]
     async fn a_local_only_package_resolves_its_revision() -> Res {
-        let (home, _home_dir) = Home::from_temp_dir()?;
+        let (lineage, _home_dir) = DomainLineage::from_temp_dir()?;
         let (paths, _temp_dir) = DomainPaths::from_temp_dir()?;
         let storage = LocalStorage::new();
         let namespace = namespace();
         create(
-            &home,
-            false,
+            lineage,
             &paths,
             &storage,
             namespace.clone(),

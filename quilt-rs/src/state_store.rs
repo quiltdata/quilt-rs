@@ -20,13 +20,9 @@ use tokio::sync::Mutex;
 use tracing::info;
 use tracing::warn;
 
-use crate::dataspace::contract::LOCAL_SUFFIX;
-use crate::dataspace::contract::Registry;
 use crate::file_stamp::FileId;
 use crate::file_stamp::FileStamp;
 use crate::object_hash::ObjectHash;
-use crate::sqlite::Connection;
-use crate::sqlite::ConnectionError;
 use crate::stat_cache::CachedHash;
 use crate::stat_cache::FULL_HASH_EVERY;
 use crate::stat_cache::StatCache;
@@ -64,10 +60,9 @@ CREATE TABLE stat_walk (
 );
 ",
     // Stat records gain the registry and the folder, which earlier ones lack,
-    // so they are dropped. `registry` is the bucket, `<name>@local` for a
-    // local registry, or '' for none; `folder` is the path as the OS spells
-    // it, so no two paths share one. Keys start with the folder, which a full
-    // walk clears of other buckets by.
+    // so they are dropped. `registry` is the bucket, or '' for none; `folder`
+    // is the path as the OS spells it, so no two paths share one. Keys start with the
+    // folder, which a full walk clears of other buckets by.
     "
 DROP TABLE file_stat;
 DROP TABLE stat_walk;
@@ -101,77 +96,35 @@ CREATE TABLE stat_walk (
 /// another's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderKey {
-    /// `None` for a package with no remote.
-    pub registry: Option<Registry>,
+    /// The remote's bucket; `None` for a package with no remote.
+    pub registry: Option<String>,
     pub package: Namespace,
     pub folder: PathBuf,
 }
 
 impl FolderKey {
-    /// The key's columns, `registry`, `namespace` and `folder`. `queue.db`
-    /// stores them too, and is never rebuilt: changing them needs its
-    /// migration as well.
-    pub(crate) fn columns(&self) -> (String, String, Vec<u8>) {
-        let registry = self
-            .registry
-            .as_ref()
-            .map_or_else(String::new, Registry::dir_name);
+    /// The key's columns, `registry`, `namespace` and `folder`.
+    fn columns(&self) -> (String, String, Vec<u8>) {
+        let registry = self.registry.clone().unwrap_or_default();
         (registry, self.package.to_string(), os_bytes(&self.folder))
-    }
-
-    /// The key [`Self::columns`] gave, or `None` for columns no key gives.
-    pub(crate) fn from_columns(registry: String, namespace: &str, folder: &[u8]) -> Option<Self> {
-        let registry = if registry.is_empty() {
-            None
-        } else if let Some(name) = registry.strip_suffix(LOCAL_SUFFIX) {
-            if name.is_empty() {
-                return None;
-            }
-            Some(Registry::Local(name.to_string()))
-        } else {
-            Some(Registry::S3(registry))
-        };
-        Some(Self {
-            registry,
-            package: Namespace::try_from(namespace).ok()?,
-            folder: os_path(folder)?,
-        })
     }
 }
 
 /// The path as the OS spells it: bytes on Unix, UTF-16 on Windows. Not
 /// `as_encoded_bytes`, whose encoding may change and must not be stored.
 #[cfg(unix)]
-pub(crate) fn os_bytes(path: &Path) -> Vec<u8> {
+fn os_bytes(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(windows)]
-pub(crate) fn os_bytes(path: &Path) -> Vec<u8> {
+fn os_bytes(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str()
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect()
-}
-
-#[cfg(unix)]
-#[allow(clippy::unnecessary_wraps, reason = "Windows can refuse the bytes")]
-pub(crate) fn os_path(bytes: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-}
-
-#[cfg(windows)]
-pub(crate) fn os_path(bytes: &[u8]) -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let (pairs, rest) = bytes.as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    let wide: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
 }
 
 /// What moved a package's last-change time.
@@ -229,15 +182,6 @@ enum StoreError {
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         Self::Sqlite(err)
-    }
-}
-
-impl From<ConnectionError> for StoreError {
-    fn from(err: ConnectionError) -> Self {
-        match err {
-            ConnectionError::Sqlite(err) => Self::Sqlite(err),
-            ConnectionError::Closed => Self::Closed,
-        }
     }
 }
 
@@ -688,6 +632,58 @@ async fn migrate(connection: &Connection) -> Result<(), StoreError> {
         .await
 }
 
+/// A SQLite connection whose work runs on tokio's blocking threads.
+#[derive(Clone)]
+struct Connection(Arc<std::sync::Mutex<Option<rusqlite::Connection>>>);
+
+impl Connection {
+    async fn open(path: &Path) -> Result<Self, StoreError> {
+        let path = path.to_owned();
+        Self::open_with(move || rusqlite::Connection::open(path)).await
+    }
+
+    async fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_with(rusqlite::Connection::open_in_memory).await
+    }
+
+    async fn open_with<F>(open: F) -> Result<Self, StoreError>
+    where
+        F: FnOnce() -> rusqlite::Result<rusqlite::Connection> + Send + 'static,
+    {
+        let db = tokio::task::spawn_blocking(open)
+            .await
+            .map_err(|_| StoreError::Closed)??;
+        Ok(Self(Arc::new(std::sync::Mutex::new(Some(db)))))
+    }
+
+    async fn call<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut rusqlite::Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let inner = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().map_err(|_| StoreError::Closed)?;
+            f(guard.as_mut().ok_or(StoreError::Closed)?)
+        })
+        .await
+        .map_err(|_| StoreError::Closed)?
+    }
+
+    async fn close(&self) -> Result<(), StoreError> {
+        let inner = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = inner.lock().map_err(|_| StoreError::Closed)?.take();
+            match db {
+                Some(db) => db.close().map_err(|(_, err)| err.into()),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|_| StoreError::Closed)?
+    }
+}
+
 /// A `file_stat` row as SQLite holds it.
 struct StatRow {
     path: String,
@@ -755,12 +751,12 @@ fn from_nanos(ns: i64) -> SystemTime {
     }
 }
 
-pub(crate) fn to_millis(at: SystemTime) -> i64 {
+fn to_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-pub(crate) fn from_millis(ms: i64) -> SystemTime {
+fn from_millis(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
@@ -779,7 +775,7 @@ mod tests {
     /// `acme/demo` from `bucket`, in the dataspace `dataspace`.
     fn copy(bucket: &str, dataspace: &str) -> FolderKey {
         FolderKey {
-            registry: Some(Registry::S3(bucket.to_string())),
+            registry: Some(bucket.to_string()),
             package: ns(),
             folder: [dataspace, bucket, "acme", "demo"].iter().collect(),
         }
@@ -791,41 +787,6 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
-    }
-
-    /// A local registry's column holds `@`, so no bucket's can match it.
-    #[test]
-    fn a_local_registrys_column_is_no_buckets() {
-        let local = FolderKey {
-            registry: Some(Registry::Local("lab-mac".to_string())),
-            ..key()
-        };
-        assert_eq!(local.columns().0, "lab-mac@local");
-        assert!(quilt_uri::check_bucket(&local.columns().0).is_err());
-    }
-
-    /// `queue.db` is never rebuilt, so every key reads back from its
-    /// columns as it was written: a bucket's, a local registry's, and none.
-    #[test]
-    fn a_key_reads_back_from_its_columns() {
-        for registry in [
-            Some(Registry::S3("bucket-a".to_string())),
-            Some(Registry::Local("lab-mac".to_string())),
-            None,
-        ] {
-            let written = FolderKey { registry, ..key() };
-            let (registry, namespace, folder) = written.columns();
-            assert_eq!(
-                FolderKey::from_columns(registry, &namespace, &folder),
-                Some(written)
-            );
-        }
-        // A local registry has a name, so no key gives a bare `@local`.
-        let (_, namespace, folder) = key().columns();
-        assert_eq!(
-            FolderKey::from_columns("@local".to_string(), &namespace, &folder),
-            None
-        );
     }
 
     #[test(tokio::test)]
@@ -931,7 +892,7 @@ mod tests {
         store.save_stat_cache(&key(), &cache).await;
 
         let moved = FolderKey {
-            registry: Some(Registry::S3("bucket-b".to_string())),
+            registry: Some("bucket-b".to_string()),
             ..key()
         };
         let mut cache = store.stat_cache(&moved).await;

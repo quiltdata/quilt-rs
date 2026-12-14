@@ -172,7 +172,7 @@ async fn measure(rows: usize) -> Res<Vec<(&'static str, Duration)>> {
         &paths,
         &storage,
         &remote,
-        flow::WorkflowCheck::Gate { host: None },
+        None,
         home,
         status,
         namespace,

@@ -59,7 +59,7 @@ pub async fn package_commit(
     metadata: &str,
     workflow: WorkflowIntent,
     host_config: Option<HostConfig>,
-) -> Result<quilt::flow::Recorded, Error> {
+) -> Result<quilt::flow::Committed, Error> {
     debug!(
         "Committing the package.\nNamespace:\n{},\nmessage: {},\nuser_meta: {},\nworkflow: {:?}",
         namespace, message, metadata, workflow
@@ -71,10 +71,8 @@ pub async fn package_commit(
         .await?
         .ok_or_else(|| Error::from(quilt::InstallPackageError::NotInstalled(namespace)))?;
 
-    let (workflow, unchecked) = installed_package
-        .resolve_workflow_for_commit(workflow)
-        .await?;
-    let recorded = model
+    let workflow = installed_package.resolve_workflow(workflow).await?;
+    model
         .package_commit(
             &installed_package,
             message.to_string(),
@@ -82,8 +80,7 @@ pub async fn package_commit(
             workflow,
             host_config,
         )
-        .await?;
-    Ok(recorded.with_unchecked(unchecked))
+        .await
 }
 
 pub async fn install_package_only(
@@ -346,7 +343,13 @@ pub async fn login(
     host: &quilt_uri::Host,
     code: String,
 ) -> Result<(), Error> {
-    model.remote().login(host, code).await?;
+    model
+        .get_quilt()
+        .lock()
+        .await
+        .get_remote()
+        .login(host, code)
+        .await?;
     Ok(())
 }
 
@@ -355,7 +358,13 @@ pub async fn login_oauth(
     host: &quilt_uri::Host,
     params: quilt::auth::OAuthParams,
 ) -> Result<(), Error> {
-    model.remote().login_oauth(host, params).await?;
+    model
+        .get_quilt()
+        .lock()
+        .await
+        .get_remote()
+        .login_oauth(host, params)
+        .await?;
     Ok(())
 }
 
@@ -370,7 +379,7 @@ pub async fn revision_message(
     model: &impl QuiltModel,
     manifest_uri: ManifestUri,
 ) -> Result<Option<String>, Error> {
-    let manifest = model.fetch_remote_manifest(&manifest_uri).await?;
+    let manifest = model.browse_remote_manifest(&manifest_uri).await?;
     Ok(manifest.header.message().map(str::to_owned))
 }
 
@@ -380,7 +389,10 @@ pub async fn get_or_register_client(
     redirect_uri: &str,
 ) -> Result<String, Error> {
     let client = model
-        .remote()
+        .get_quilt()
+        .lock()
+        .await
+        .get_remote()
         .get_or_register_client(host, redirect_uri)
         .await?;
     Ok(client.client_id)
@@ -429,7 +441,7 @@ mod tests {
         // origin, and hash — not reconstructed from any installed lineage.
         let expected = requested.clone();
         model
-            .expect_fetch_remote_manifest()
+            .expect_browse_remote_manifest()
             .times(1)
             .withf(move |uri| *uri == expected)
             .returning(|_| {
@@ -495,7 +507,7 @@ mod tests {
 
     /// Publish `settings` through `model` on a mocked lock.
     async fn publish_with(model: &MockQuiltModel, settings: &PublishSettings) -> Result<(), Error> {
-        let installed = crate::engine::model::mocks::nowhere()
+        let installed = quilt::LocalDomain::new(std::path::PathBuf::new())
             .create_installed_package(("acme", "demo").into());
         let locked = installed.namespace.clone();
         let status = quilt::lineage::InstalledPackageStatus::default();
@@ -553,7 +565,7 @@ mod tests {
         let mut model = MockQuiltModel::new();
         model.expect_get_installed_package().returning(|_| {
             Ok(Some(
-                crate::engine::model::mocks::nowhere()
+                quilt::LocalDomain::new(std::path::PathBuf::new())
                     .create_installed_package(("acme", "demo").into()),
             ))
         });
@@ -593,7 +605,7 @@ mod tests {
         let mut model = MockQuiltModel::new();
         model.expect_get_installed_package().returning(|_| {
             Ok(Some(
-                crate::engine::model::mocks::nowhere()
+                quilt::LocalDomain::new(std::path::PathBuf::new())
                     .create_installed_package(("acme", "demo").into()),
             ))
         });

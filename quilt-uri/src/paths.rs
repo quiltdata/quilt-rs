@@ -8,14 +8,12 @@ use crate::Namespace;
 // literal value today is incidental, the two contracts can evolve
 // independently.
 const MANIFEST_DIR: &str = ".quilt/packages";
-
-/// The prefix every package's tags share.
-pub const TAGS_PREFIX: &str = ".quilt/named_packages/";
+const TAGS_DIR: &str = ".quilt/named_packages";
 
 /// Where do we store tagged "packages". Files that contain packages' hashes.
 #[must_use]
 pub fn tag_key(namespace: &Namespace, tag: &str) -> String {
-    format!("{TAGS_PREFIX}{namespace}/{tag}")
+    format!("{TAGS_DIR}/{namespace}/{tag}")
 }
 
 /// What is the path to the JSONL manifest based on its `hash`

@@ -20,35 +20,15 @@ Where package files (working copies) live. Each installed package occupies
 `<owner>/<package>/` inside it.
 
 *QuiltSync*: set by the user on the Setup page on first launch, then stored in
-`$DATA_DIR/.quilt/domain.json` and read from there on subsequent starts.
+`$DATA_DIR/.quilt/data.json` and read from there on subsequent starts.
 Defaults to `~/QuiltSync` if the user has not configured it yet.
 *CLI/library*: the caller provides the path.
 
-## Domain (`$DATA_DIR/.quilt/domain.json`, `$DATA_DIR/.quilt/refs/`)
+## Domain (`$DATA_DIR/.quilt/data.json`)
 
-*All components (quilt-rs, quilt-cli, QuiltSync).* `domain.json` holds the
-home directory path; `refs/<owner>/<package>.json` holds one installed
-package's remote origin and local commit state. Path is hardcoded relative to
-`$DATA_DIR`.
-
-| Artifact | Path |
-|----------|------|
-| Package ref | `.quilt/refs/<owner>/<package>.json` |
-| Remote tip cache, which may be missing or stale | `.quilt/refs/<owner>/<package>.json.latest` |
-| Domain config | `.quilt/domain.json` |
-| Package lock | `.quilt/locks/<owner>/<package>.lock` |
-| Domain lock | `.quilt/domain.lock` |
-| Move lock, held by a move to refs or back | `.quilt/migrate.lock` |
-
-A domain kept in `data.json` by an earlier version moves here on its first
-use, which keeps that file as `data.json.pre-refs` and leaves in `data.json` a
-stub that earlier versions fail to read. Under `data.json.lock`, which
-earlier versions write `data.json` under, the move copies `data.json` to
-`data.json.migrating` and puts the stub in its place; it then reads only that
-copy. `quilt lineage rollback` moves
-the domain back: it writes `data.json.rollback` from the refs, moves `refs/`
-to `refs.rolled-back-<uuid>/`, and puts that file in place of the stub. A
-move or rollback a kill interrupted resumes from what these files show.
+*All components (quilt-rs, quilt-cli, QuiltSync).* Tracks all installed
+packages, their remote origins, local commit state, and the home directory
+path. Path is hardcoded relative to `$DATA_DIR`.
 
 ## Package state (`$DATA_DIR/.quilt/`)
 
@@ -60,37 +40,6 @@ library.
 | Cached remote manifests | `$DATA_DIR/.quilt/packages/<bucket>/<hash>` | Bucket and hash from the remote manifest URI |
 | Installed manifests | `$DATA_DIR/.quilt/installed/<ns>/<hash>` | Namespace from the package, hash from the manifest |
 | Object store | `$DATA_DIR/.quilt/objects/<sha256hex>` | Hash derived from file content |
-
-## Dataspace Domain (`bio.quilt.dataspace/`)
-
-*quilt-rs.* The Domain that dataspaces use, beside `$DATA_DIR`, not in it.
-`quilt_rs::domain::locate` places it: a `--domain` value, else
-`QUILT_DOMAIN`, else `bio.quilt.dataspace/` in the OS's local data folder
-(`~/Library/Application Support/` on macOS, `~/.local/share/` on Linux,
-`%LOCALAPPDATA%` on Windows). No client selects it that way yet: QuiltSync
-and quilt-cli still name `$DATA_DIR` with `--domain` and `QUILT_DOMAIN`.
-
-| Artifact | Path |
-|----------|------|
-| Default dataspace, dataspaces on autosync, import state (format 2) | `domain.json` |
-| Autosync's queue | `queue.db` |
-| Rebuildable state | `state.db` |
-| Staged writes | `staging/` |
-| Domain lock, held by a writer of `domain.json` and by an import | `domain.lock` |
-| A bucket's Package Store | `registries/<bucket>/{latest,packages,installed,objects,locks}/` |
-| The local registry | `registries/@local/` |
-
-`quilt_rs::domain::import::import` fills it from a domain on refs in
-`$DATA_DIR/.quilt/`, which it only reads: each package's installed manifests
-and the objects they name go to its bucket's store, or the local registry's
-for a package with no remote, and each ref becomes a `sync` entry in the old
-home's `data.toml` and `data.lock.toml`. The home becomes the default
-dataspace. Going back is using `$DATA_DIR` again; nothing done in the Domain
-since is carried back. An import that stopped part way runs again to the
-end; one that finished does not run again. What it copies is synced to disk
-before it records itself done. It refuses, before copying anything, packages
-whose folders would be one folder on the home's drive, such as two names that
-differ only in case where the drive ignores case.
 
 ## Auth (`$DATA_DIR/.auth/`)
 
